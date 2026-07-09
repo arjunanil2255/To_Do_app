@@ -64,6 +64,8 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
   late final AnimationController _bgController;
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
 
   @override
   void initState() {
@@ -72,11 +74,15 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
       vsync: this,
       duration: const Duration(seconds: 12),
     )..repeat();
+    _searchController.addListener(() {
+      setState(() => _searchQuery = _searchController.text.trim().toLowerCase());
+    });
   }
 
   @override
   void dispose() {
     _bgController.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -113,11 +119,40 @@ class _HomeState extends State<Home> with SingleTickerProviderStateMixin {
               );
             },
           ),
-          // ---- Foreground content: the todo list ----
+          // ---- Foreground content: search + todo list ----
           SafeArea(
             child: Padding(
               padding: const EdgeInsets.only(top: 60),
-              child: const TodoList(),
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: TextField(
+                      controller: _searchController,
+                      decoration: InputDecoration(
+                        hintText: 'Search tasks...',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _searchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear),
+                                onPressed: () {
+                                  _searchController.clear();
+                                },
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: Colors.white.withValues(alpha: 0.08),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                    ),
+                  ),
+                  Expanded(child: TodoList(searchQuery: _searchQuery)),
+                ],
+              ),
             ),
           ),
         ],
@@ -207,16 +242,28 @@ class _OrbSpec {
 // =============================================================================
 
 class TodoList extends StatelessWidget {
-  const TodoList({super.key});
+  final String searchQuery;
+
+  const TodoList({super.key, this.searchQuery = ''});
 
   @override
   Widget build(BuildContext context) {
-    final stream = supabase
+    var stream = supabase
         .from('todos')
         .stream(primaryKey: ['id'])
-        .order('created_at', ascending: false);
+        .order('created_at', ascending: false) as Stream<List<Map<String, dynamic>>>;
+
+    if (searchQuery.isNotEmpty) {
+      final query = searchQuery;
+      stream = stream.map((todos) => todos.where((t) {
+        final title = (t['title'] as String? ?? '').toLowerCase();
+        final desc = (t['description'] as String? ?? '').toLowerCase();
+        return title.contains(query) || desc.contains(query);
+      }).toList());
+    }
 
     return StreamBuilder<List<Map<String, dynamic>>>(
+      key: ValueKey(searchQuery),
       stream: stream,
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
@@ -226,12 +273,15 @@ class TodoList extends StatelessWidget {
           return Center(child: Text('Error: ${snapshot.error}'));
         }
         final todos = snapshot.data ?? [];
+
         if (todos.isEmpty) {
-          return const Center(
+          return Center(
             child: Text(
-              'No tasks yet.\nTap + to add one.',
+              searchQuery.isNotEmpty
+                  ? 'No tasks match "$searchQuery".'
+                  : 'No tasks yet.\nTap + to add one.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white70, fontSize: 16),
+              style: const TextStyle(color: Colors.white70, fontSize: 16),
             ),
           );
         }
@@ -241,7 +291,7 @@ class TodoList extends StatelessWidget {
           itemCount: todos.length,
           itemBuilder: (context, index) {
             final todo = todos[index];
-            return _TodoCard(todo: todo);
+            return _TodoCard(todo: todo, searchQuery: searchQuery);
           },
         );
       },
@@ -251,8 +301,9 @@ class TodoList extends StatelessWidget {
 
 class _TodoCard extends StatelessWidget {
   final Map<String, dynamic> todo;
+  final String searchQuery;
 
-  const _TodoCard({required this.todo});
+  const _TodoCard({required this.todo, this.searchQuery = ''});
 
   Future<void> _toggleDone(BuildContext context) async {
     await supabase
@@ -265,9 +316,40 @@ class _TodoCard extends StatelessWidget {
     await supabase.from('todos').delete().eq('id', todo['id']);
   }
 
+  List<TextSpan> _highlight(String text, TextStyle style) {
+    if (searchQuery.isEmpty) return [TextSpan(text: text, style: style)];
+
+    final lower = text.toLowerCase();
+    final query = searchQuery.toLowerCase();
+    final spans = <TextSpan>[];
+    int start = 0;
+
+    while (true) {
+      final idx = lower.indexOf(query, start);
+      if (idx == -1) {
+        spans.add(TextSpan(text: text.substring(start), style: style));
+        break;
+      }
+      if (idx > start) {
+        spans.add(TextSpan(text: text.substring(start, idx), style: style));
+      }
+      spans.add(TextSpan(
+        text: text.substring(idx, idx + query.length),
+        style: style.copyWith(
+          backgroundColor: Colors.amber.withValues(alpha: 0.35),
+          color: Colors.white,
+        ),
+      ));
+      start = idx + query.length;
+    }
+    return spans;
+  }
+
   @override
   Widget build(BuildContext context) {
     final bool isDone = todo['is_done'] as bool? ?? false;
+    final title = todo['title'] ?? '';
+    final desc = (todo['description'] ?? '').toString();
 
     return Dismissible(
       key: ValueKey(todo['id']),
@@ -304,32 +386,74 @@ class _TodoCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    todo['title'] ?? '',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      decoration: isDone ? TextDecoration.lineThrough : null,
-                      color: isDone ? Colors.white54 : Colors.white,
+                  RichText(
+                    text: TextSpan(
+                      children: _highlight(
+                        title,
+                        TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          decoration: isDone ? TextDecoration.lineThrough : null,
+                          color: isDone ? Colors.white54 : Colors.white,
+                        ),
+                      ),
                     ),
                   ),
-                  if ((todo['description'] ?? '').toString().isNotEmpty) ...[
+                  if (desc.isNotEmpty) ...[
                     const SizedBox(height: 4),
-                    Text(
-                      todo['description'],
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: isDone ? Colors.white38 : Colors.white70,
+                    RichText(
+                      text: TextSpan(
+                        children: _highlight(
+                          desc,
+                          TextStyle(
+                            fontSize: 13,
+                            color: isDone ? Colors.white38 : Colors.white70,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ],
               ),
             ),
+            const SizedBox(width: 4),
+            IconButton(
+              icon: Icon(Icons.delete_outline,
+                  color: Colors.white.withValues(alpha: 0.4), size: 20),
+              onPressed: () => _confirmDelete(context),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(),
+              splashRadius: 18,
+            ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _confirmDelete(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete task?'),
+        content: Text('Delete "${todo['title']}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      if (!context.mounted) return;
+      _delete(context);
+    }
   }
 }
 
